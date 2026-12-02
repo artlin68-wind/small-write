@@ -194,6 +194,98 @@ def fetch_latest_price(stock_id: str) -> float | None:
     return None
 
 
+def _mis_num(v):
+    try:
+        x = float(str(v).split("_")[0])
+        return x if x > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def fetch_realtime_quote(stock_id: str) -> dict | None:
+    """證交所基本市況報導（MIS）盤中即時報價，上市／上櫃一起查；約 5 秒更新一次。抓不到回 None。"""
+    try:
+        r = requests.get(
+            "https://mis.twse.com.tw/stock/api/getStockInfo.jsp",
+            params={"ex_ch": f"tse_{stock_id}.tw|otc_{stock_id}.tw", "json": 1, "delay": 0},
+            headers={"User-Agent": "Mozilla/5.0"}, timeout=8,
+        )
+        for q in r.json().get("msgArray", []):
+            if q.get("c") != stock_id:
+                continue
+            # 開盤前（8:30–9:00 試撮）沒有開盤價，買賣價只是試撮掛單，不算目前股價 → 改用日收盤
+            if _mis_num(q.get("o")) is None:
+                return None
+            last = _mis_num(q.get("z"))
+            # 剛好兩筆成交之間 z 會是 "-"，改用最佳買價（再不行用開盤）
+            if last is None:
+                last = _mis_num(q.get("b")) or _mis_num(q.get("o"))
+            d = q.get("d", "")
+            return {
+                "price": last, "prev": _mis_num(q.get("y")),
+                "open": _mis_num(q.get("o")), "high": _mis_num(q.get("h")), "low": _mis_num(q.get("l")),
+                "volume": _mis_num(q.get("v")),  # 張
+                "limit_up": _mis_num(q.get("u")), "limit_down": _mis_num(q.get("w")),
+                "when": f"{d[:4]}-{d[4:6]}-{d[6:]} {q.get('t', '')}".strip(),
+                "source": "證交所即時報價",
+            }
+    except Exception:
+        pass
+    return None
+
+
+def daily_quote(price_hist_df: pd.DataFrame) -> dict | None:
+    """沒有即時報價時，用 FinMind 日資料的最後一天當作最新收盤。"""
+    if price_hist_df is None or price_hist_df.empty:
+        return None
+    df = price_hist_df.sort_values("date")
+    last = df.iloc[-1]
+    prev = df.iloc[-2] if len(df) > 1 else None
+    num = lambda k: float(last[k]) if k in last and pd.notna(last[k]) else None
+    return {
+        "price": float(last["close"]), "prev": float(prev["close"]) if prev is not None else None,
+        "open": num("open"), "high": num("max"), "low": num("min"),
+        "volume": float(last["Trading_Volume"]) / 1000 if "Trading_Volume" in last else None,
+        "limit_up": None, "limit_down": None,
+        "when": f"{str(last['date'])[:10]} 收盤", "source": "FinMind 日收盤",
+    }
+
+
+def render_price_hero(q: dict) -> None:
+    """股價大卡：目前股價、漲跌（紅漲綠跌）、開高低、昨收、成交量。"""
+    p, prev = q["price"], q.get("prev")
+    d = p - prev if prev else 0
+    col = "#ff4d4f" if d > 0 else "#2fd06a" if d < 0 else "#e6ebf2"
+    arrow = "▲" if d > 0 else "▼" if d < 0 else "－"
+    pct = abs(d) / prev * 100 if prev else 0
+    tag = ""
+    if q.get("limit_up") and p >= q["limit_up"]:
+        tag = "　漲停"
+    elif q.get("limit_down") and p <= q["limit_down"]:
+        tag = "　跌停"
+    fmt = lambda v: "－" if v is None else f"{v:,.2f}".rstrip("0").rstrip(".")
+    cell = lambda k, v, c="#e6ebf2": (
+        f'<div style="background:#0d1422;border-radius:8px;padding:6px 10px;font-size:12px;color:#9aa6b8">{k}'
+        f'<div style="font-size:18px;font-weight:700;color:{c}">{v}</div></div>')
+    vol = "－" if q.get("volume") is None else f"{q['volume']:,.0f} 張"
+    st.markdown(f"""
+    <div style="border:2px solid {col};border-radius:12px;padding:16px 20px;margin:8px 0 16px;
+                background:linear-gradient(135deg,{col}33,#111827 70%)">
+      <div style="font-size:13px;color:#9aa6b8">目前股價 ｜ {q['when']}（{q['source']}）</div>
+      <div style="display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 18px;margin:4px 0 12px;color:{col}">
+        <span style="font-size:56px;font-weight:800;line-height:1.05">{fmt(p)}</span>
+        <span style="font-size:24px;font-weight:700">{arrow} {fmt(abs(d))}（{pct:.2f}%）{tag}</span>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:8px">
+        {cell("昨收", fmt(prev))}{cell("開盤", fmt(q.get("open")))}
+        {cell("最高", fmt(q.get("high")), "#ff7a7a")}{cell("最低", fmt(q.get("low")), "#5fe08f")}
+        {cell("成交量", vol)}
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+
 @st.cache_data(ttl=3_600, show_spinner=False)
 def fetch_dividend(stock_id: str, start: str = "2019-01-01") -> pd.DataFrame:
     try:
@@ -1589,6 +1681,10 @@ def main():
         margin_df     = fetch_margin_data(sid)
         inst_df       = fetch_institutional_data(sid)
         dt_df         = fetch_day_trading(sid)
+        quote         = fetch_realtime_quote(sid) or daily_quote(price_hist_df)
+    if quote:
+        price = quote["price"]  # 盤中用即時價，殖利率等也跟著用目前股價
+        render_price_hero(quote)
     rpt["price"] = f"{price:.1f}" if price else "N/A"
 
     # ════════════════════════════════════════════════════════════
