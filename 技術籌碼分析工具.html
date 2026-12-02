@@ -65,6 +65,9 @@
 
   .ok-pass { background:#12301f; border:2px solid #3ecf74; color:#9be8b7; padding:12px 14px; border-radius:8px; margin:10px 0; }
   .not-rec { background:#3a1717; border:2px solid #ff5c5c; color:#ffa3a3; padding:12px 14px; border-radius:8px; margin:10px 0; }
+  .price-summary { display:flex; flex-wrap:wrap; gap:6px 18px; align-items:baseline; margin:4px 0 10px; color:#b3bccb; font-size:14px; }
+  .price-summary .ps-close { font-size:26px; font-weight:700; }
+  .price-summary b { color:#e6ebf2; }
   .info-box { background:#142238; border:1.5px solid #4f8ff7; padding:12px 14px; border-radius:8px; margin:10px 0; }
   .chip-box { background:#221a3b; border:1.5px solid #a78bfa; padding:12px 14px; border-radius:8px; margin:10px 0; }
   .warn-box { background:#33240f; border:1.5px solid #f39c4a; padding:12px 14px; border-radius:8px; margin:10px 0; }
@@ -346,6 +349,7 @@
 
     <div class="card">
       <h2 id="stockTitle">📈 K線圖＋均線＋成交量＋MACD</h2>
+      <div id="priceSummary" class="price-summary"></div>
       <div class="chart-wrap"><div id="chartDiv"></div></div>
       <div class="chart-wrap"><div id="volumeDiv"></div></div>
       <div class="chart-wrap"><div id="macdDiv"></div></div>
@@ -555,6 +559,27 @@ async function finmindFetch(query) {
       } catch (e2) { /* 不帶 Token 也失敗，往下回報 */ }
     }
     throw new Error(FINMIND_BLOCKED);
+  }
+}
+
+// 帶 Token 被擋時，用 FinMind 的 user_info 查原因（這支出錯時也有 CORS 標頭，瀏覽器讀得到）：
+// Token 錯誤、本小時額度用完，或只是網路一時不穩
+async function diagnoseFinmindToken() {
+  const t = finmindToken();
+  if (!t) return "";
+  try {
+    const j = await (await fetch(`https://api.web.finmindtrade.com/v2/user_info?token=${encodeURIComponent(t)}`)).json();
+    if (j.status !== 200) {
+      return "⚠️ 「API 設定」裡的 FinMind Token 無效（FinMind 回覆：" + esc(j.msg || "Token 錯誤") +
+        "），這次已自動改用免 Token 模式。請到 FinMind 網站「使用者資訊」重新複製 Token 貼上，或清空它。";
+    }
+    const used = Number(j.user_count), limit = Number(j.api_request_limit);
+    if (limit && used >= limit) {
+      return `⚠️ FinMind Token 本小時額度已用完（${used}／${limit} 次），這次已自動改用免 Token 模式；額度每小時重置，Token 本身沒問題。`;
+    }
+    return `ℹ️ 有幾筆帶 Token 的查詢一時連不上，已自動改用免 Token 模式補抓；Token 本身正常（本小時已用 ${used}／${limit} 次），可忽略。`;
+  } catch (e) {
+    return "⚠️ 有幾筆帶 Token 的查詢被 FinMind 拒絕，已自動改用免 Token 模式；目前無法確認 Token 狀態，若一直出現，請檢查 Token 是否貼錯。";
   }
 }
 
@@ -1592,7 +1617,17 @@ function renderPriceChartSVG(full, sname) {
     svg += `<line x1="${x.toFixed(1)}" y1="${y(r.high).toFixed(1)}" x2="${x.toFixed(1)}" y2="${y(r.low).toFixed(1)}" stroke="${col}" stroke-width="1"/>`;
     const yA = y(Math.max(r.open, r.close)), yB = y(Math.min(r.open, r.close));
     const h = Math.max(1, yB - yA);
-    svg += `<rect x="${(x - cw / 2).toFixed(1)}" y="${yA.toFixed(1)}" width="${cw.toFixed(1)}" height="${h.toFixed(1)}" fill="${up ? col : col}" opacity="${up ? 1 : 1}"/>`;
+    svg += `<rect x="${(x - cw / 2).toFixed(1)}" y="${yA.toFixed(1)}" width="${cw.toFixed(1)}" height="${h.toFixed(1)}" fill="${col}"/>`;
+  });
+  // 透明感應條：滑鼠移上（手機點一下）顯示當天開高低收
+  view.forEach((r, i) => {
+    const prev = s + i > 0 ? full[s + i - 1].close : null;
+    const chg = prev ? `
+漲跌 ${fmtChg(r.close - prev, prev)}` : "";
+    svg += `<rect x="${(cx(i) - step / 2).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH.toFixed(1)}" fill="transparent"><title>${r.date}
+開 ${fmtPx(r.open)}　高 ${fmtPx(r.high)}
+低 ${fmtPx(r.low)}　收 ${fmtPx(r.close)}${chg}
+量 ${lotStr(r.volume)} 張</title></rect>`;
   });
   // 均線
   const maLine = (arr, col) => {
@@ -1619,6 +1654,27 @@ function renderPriceChartSVG(full, sname) {
 
   renderVolumeSVG(view, viewN, step);
   renderMacdSVG(full, s, viewN, step, dates);
+}
+
+const fmtPx = v => v.toLocaleString(undefined, { minimumFractionDigits: v < 50 ? 2 : 0, maximumFractionDigits: 2 });
+function fmtChg(d, prev) {
+  const sign = d > 0 ? "+" : d < 0 ? "−" : "";
+  return `${sign}${fmtPx(Math.abs(d))}（${sign}${(Math.abs(d) / prev * 100).toFixed(2)}%）`;
+}
+
+// K 線圖上方：最新收盤、漲跌、開高低量，以及前一交易日收盤
+function renderPriceSummary(rows) {
+  const el = document.getElementById("priceSummary");
+  const last = rows[rows.length - 1], prev = rows[rows.length - 2];
+  if (!last) { el.innerHTML = ""; return; }
+  const d = prev ? last.close - prev.close : 0;
+  const col = d > 0 ? "#ff5c5c" : d < 0 ? "#3ecf74" : "#e6ebf2";
+  el.innerHTML =
+    `<span>${esc(last.date)} 收盤</span>` +
+    `<span class="ps-close" style="color:${col}">${fmtPx(last.close)}</span>` +
+    (prev ? `<span style="color:${col}">${fmtChg(d, prev.close)}</span>` : "") +
+    `<span>開 <b>${fmtPx(last.open)}</b>　高 <b>${fmtPx(last.high)}</b>　低 <b>${fmtPx(last.low)}</b>　量 <b>${lotStr(last.volume)}</b> 張</span>` +
+    (prev ? `<span>前一交易日（${esc(prev.date)}）收盤 <b>${fmtPx(prev.close)}</b></span>` : "");
 }
 
 function renderVolumeSVG(view, viewN, step) {
@@ -3102,6 +3158,7 @@ async function runAnalysis() {
     document.getElementById("stockTitle").textContent = `📈 ${sname} K線圖＋均線＋成交量＋MACD`;
 
     // 圖表（自製 SVG）
+    renderPriceSummary(priceRows);
     renderPriceChartSVG(priceRows, sname);
     renderMacdEval(macdSig);
 
@@ -3193,9 +3250,7 @@ async function runAnalysis() {
     };
 
     document.getElementById("resultsArea").classList.remove("hidden");
-    setStatus(finmindTokenBad
-      ? "✅ 分析完成。⚠️ 但「API 設定」裡的 FinMind Token 好像無效（帶 Token 查詢失敗、不帶反而成功），請確認是否貼錯，或清空它。"
-      : "✅ 分析完成", "ok");
+    setStatus(finmindTokenBad ? "✅ 分析完成。" + await diagnoseFinmindToken() : "✅ 分析完成", "ok");
     document.getElementById("resultsArea").scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (e) {
     console.error(e);
